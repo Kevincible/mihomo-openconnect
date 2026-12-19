@@ -5,13 +5,13 @@
     "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0"
   },
   "openconnect": {
-    "version": "v0.1.1-0.20261217090357-61861c9f342a",
-    "commit": "61861c9f342a7f9ea62ca674b7e9555481ebeedd",
+    "version": "v0.1.1-0.20261219010209-89c742e08215",
+    "commit": "89c742e0821531676bad77d32587031b117f4351",
     "branch": "main"
   },
   "go": "1.27.3",
   "channel": "candidate",
-  "inputs_digest": "6375fec35e265d30cc6ade886f7bea89f2ec22f54ed6c86a6cd53a1bed4ddbff",
-  "adapter_commit": "b12e474df73837e31f20b3b57f3a1607d2c0eb1a",
-  "release": "v1.19.35-oc.2"
+  "inputs_digest": "16a5023f3ad53964a414df1ee3e911073fc7e0e63d8b77028c9af2c7873f7d2f",
+  "adapter_commit": "c8e16402c8540d88b5b9312b9f41ff417e676bec",
+  "release": "v1.19.35-oc.3"
 }
