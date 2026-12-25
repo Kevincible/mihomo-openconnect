@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "mihomo": {
-    "tag": "v1.19.35",
-    "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0"
+    "tag": "v1.19.36",
+    "commit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0"
   },
   "openconnect": {
     "version": "v0.1.1-0.20261219010209-89c742e08215",
@@ -11,7 +11,7 @@
   },
   "go": "1.27.3",
   "channel": "candidate",
-  "inputs_digest": "16a5023f3ad53964a414df1ee3e911073fc7e0e63d8b77028c9af2c7873f7d2f",
-  "adapter_commit": "c8e16402c8540d88b5b9312b9f41ff417e676bec",
-  "release": "v1.19.35-oc.3"
+  "inputs_digest": "3c349b26c5301acb241b3e9ed90cc26bfe98461cac088ed2c59e981c08fed5f3",
+  "adapter_commit": "0f6b4e7aa011e76f613f250bc577a314ed5c4ff5",
+  "release": "v1.19.36-oc.1"
 }
