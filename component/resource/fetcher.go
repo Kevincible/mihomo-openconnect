@@ -35,6 +35,8 @@ type Fetcher[V any] struct {
 	watcher      *fswatch.Watcher
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
+	startMu      sync.Mutex
+	workers      sync.WaitGroup
 }
 
 func (f *Fetcher[V]) Name() string {
@@ -167,10 +169,15 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 }
 
 func (f *Fetcher[V]) Close() error {
+	// Prevent a concurrent Initial from starting a worker after Wait returns.
+	f.startMu.Lock()
 	f.ctxCancel()
-	if f.watcher != nil {
-		_ = f.watcher.Close()
+	watcher := f.watcher
+	f.startMu.Unlock()
+	if watcher != nil {
+		_ = watcher.Close()
 	}
+	f.workers.Wait()
 	return nil
 }
 
@@ -210,6 +217,11 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 }
 
 func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
+	f.startMu.Lock()
+	defer f.startMu.Unlock()
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
 	// pull contents automatically
 	if f.vehicle.Type() == P.File {
 		f.watcher, err = fswatch.NewWatcher(fswatch.Options{
@@ -224,7 +236,11 @@ func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 			return err
 		}
 	} else if f.interval > 0 {
-		go f.pullLoop(forceUpdate)
+		f.workers.Add(1)
+		go func() {
+			defer f.workers.Done()
+			f.pullLoop(forceUpdate)
+		}()
 	}
 	return
 }
