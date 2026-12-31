@@ -11,7 +11,7 @@
   },
   "go": "1.27.3",
   "channel": "candidate",
-  "inputs_digest": "3c349b26c5301acb241b3e9ed90cc26bfe98461cac088ed2c59e981c08fed5f3",
-  "adapter_commit": "0f6b4e7aa011e76f613f250bc577a314ed5c4ff5",
-  "release": "v1.19.36-oc.1"
+  "inputs_digest": "e5950acfd25a68bd1c9643694aba3cddcb40129f9cf159ab3d8036eef14839b0",
+  "adapter_commit": "94f76e41df02c7e6effbe3ad4e7363ce3d2a0649",
+  "release": "v1.19.36-oc.2"
 }
