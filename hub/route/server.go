@@ -388,7 +388,12 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 	t := statistic.DefaultManager
 	buf := &bytes.Buffer{}
 	var err error
-	for range tick.C {
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+		}
 		buf.Reset()
 		up, down := t.Now()
 		upTotal, downTotal := t.Total()
@@ -435,7 +440,12 @@ func memory(w http.ResponseWriter, r *http.Request) {
 	buf := &bytes.Buffer{}
 	var err error
 	first := true
-	for range tick.C {
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+		}
 		buf.Reset()
 
 		inuse := t.Memory()
@@ -527,7 +537,17 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
-	for logM := range ch {
+	for {
+		var logM log.Event
+		select {
+		case <-r.Context().Done():
+			return
+		case item, ok := <-ch:
+			if !ok {
+				return
+			}
+			logM = item
+		}
 		if logM.LogLevel < level {
 			continue
 		}

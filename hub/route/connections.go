@@ -63,7 +63,12 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 
 	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
 	defer tick.Stop()
-	for range tick.C {
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+		}
 		if err := sendSnapshot(); err != nil {
 			break
 		}
