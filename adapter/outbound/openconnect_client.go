@@ -20,7 +20,28 @@ type openConnectStack struct {
 }
 
 func (s *openConnectStack) matches(config oc.TunnelConfiguration) bool {
-	return s != nil && s.mtu == config.MTU && slices.Equal(s.addresses, config.Addresses)
+	return s != nil && s.mtu == config.MTU && s.hasAddresses(config.Addresses)
+}
+
+// The gateway can reorder or repeat prefixes when the session reconnects.
+func (s *openConnectStack) hasAddresses(addresses []netip.Prefix) bool {
+	if s == nil {
+		return false
+	}
+	if slices.Equal(s.addresses, addresses) {
+		return true
+	}
+	for _, address := range addresses {
+		if !slices.Contains(s.addresses, address) {
+			return false
+		}
+	}
+	for _, address := range s.addresses {
+		if !slices.Contains(addresses, address) {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *OpenConnect) start() error {
