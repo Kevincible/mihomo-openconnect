@@ -1,0 +1,2 @@
+# Context lines in unified diffs start with a space, including blank lines and Go tabs.
+/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

@@ -46,6 +46,18 @@ jobs:
           go mod verify
           test -z "$(gofmt -l adapter/outbound/openconnect*.go adapter/openconnect_test.go)"
           git diff --exit-code -- go.mod go.sum
+      - name: Prepare networking dependencies for releases that include patches
+        if: hashFiles('scripts/openconnect/prepare.py') != ''
+        run: |
+          python3 scripts/openconnect/prepare.py
+          echo 'GOFLAGS=-modfile=.build/openconnect/patched.mod' >> "$GITHUB_ENV"
+      - name: MTU, UDP buffer ownership and ARM64 race regressions
+        if: hashFiles('scripts/openconnect/prepare.py') != ''
+        run: |
+          go test -mod=readonly -race -tags with_gvisor -count=1 \
+            -run '^Test(DTLSMTUProbe|StackMTU|UDPForwarderReleasesClonedBuffer|RaceUncheckedAtomicCompareAndSwapUintptr)' \
+            github.com/sagernet/sing-openconnect github.com/metacubex/sing-wireguard \
+            github.com/metacubex/sing-tun github.com/metacubex/gvisor/pkg/sync
       - name: Routing, groups, DNS, providers and shared dependency regressions
         run: go test -mod=readonly -tags with_gvisor ./adapter/... ./component/dialer/... ./component/proxydialer/... ./config ./dns ./rules/... ./transport/openvpn/... ./transport/vless/... ./transport/snell/... ./transport/jls/... ./transport/shadowtls/... ./transport/tlsmirror/... ./transport/hysteria/...
       - name: Build without gVisor (configuration reports required build tag)
@@ -74,6 +86,11 @@ jobs:
             scripts/openconnect/build.py
       - name: Build isolated ocserv fixture
         run: docker build -t mihomo-openconnect-ocserv:test tests/openconnect/ocserv
+      - name: Prepare networking dependencies for releases that include patches
+        if: hashFiles('scripts/openconnect/prepare.py') != ''
+        run: |
+          python3 scripts/openconnect/prepare.py
+          echo 'GOFLAGS=-modfile=.build/openconnect/patched.mod' >> "$GITHUB_ENV"
       - name: Real VPN traffic, authentication, fallback, reconnect and lifecycle
         run: go test -mod=readonly -race -tags with_gvisor ./adapter/outbound -run TestOpenConnectIntegration -count=1 -v -timeout 12m
   build:

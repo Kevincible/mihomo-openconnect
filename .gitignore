@@ -28,5 +28,6 @@ test/config/cache*
 .fleet/
 # OpenConnect release output
 /dist/
+/.build/openconnect/
 __pycache__/
 *.pyc

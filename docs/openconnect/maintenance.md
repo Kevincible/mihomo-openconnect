@@ -4,6 +4,21 @@
 
 The repository retains Mihomo's original module path and complete source history. Functional edits are concentrated in the OpenConnect files, parser registration, appended enums and module dependencies. The opt-in `OPENCONNECT` rule adds `component/openconnect`, dedicated rule/DNS/config files, and small hooks in the existing parsers, resolver and executor. It uses only the pinned library's public API and requires no dependency fork or new update step. Small format-string corrections in `adapter/provider/override_expr.go` and `transport/vless/vision/conn.go` make upstream pass the newer Go vet checks. The original upstream build/release/CMFA workflows are replaced, so this fork does not publish to upstream services.
 
+## Networking patches
+
+Run `python3 scripts/openconnect/prepare.py` from the checkout root before local builds or tests, then pass `-mod=readonly -modfile=.build/openconnect/patched.mod` to Go. The release builder and validation jobs use the same preparation step. It checks the selected modules against the original checksums and the sing-openconnect lock, copies them into a private staging directory and applies [one patch per dependency](../../patches). It regenerates `.build/openconnect` on each run. The checked-in module files and the Go module cache stay unchanged.
+
+| Module | Scope |
+| --- | --- |
+| sing-openconnect | Confirm the minimum DTLS MTU, measure RTT, deliver data during probing and fall back to CSTP when the probe fails. |
+| sing-wireguard | Update the gVisor link MTU in place and notify existing TCP endpoints about reductions. |
+| sing-tun | Release the temporary buffer reference after copying the UDP payload. |
+| gVisor | Keep the expected and replacement CAS values in separate registers. Only compiled under `race && arm64`. |
+
+Patch context failures stop the build. When upgrading, compare the dependency change with the regression tests in its patch. Remove redundant hunks after verifying equivalent behavior. Each platform manifest records the original versions, module sums and SHA-256 of the patches. The source fingerprint also covers the patches and preparation script.
+
+Go module consumers do not inherit these local replacements. To use the release dependency set, build from the pinned checkout with the prepared module file. Hosts can add their own integration changes to the staged copies after preparation.
+
 ## Tracking
 
 [Track upstream and release](../../.github/workflows/track-upstream.yml) runs at minute 17 every six hours and can be dispatched manually. It selects the newest stable Mihomo release and the current commit on sing-openconnect's `main` branch, including after a force push. A stable version tag (`vMAJOR.MINOR.PATCH`) at that commit selects the stable channel. A new untagged commit selects the candidate channel. A moved Mihomo tag, merge conflict, invalid version or dependency error fails the job.

@@ -1,0 +1,356 @@
+diff --git a/device_stack.go b/device_stack.go
+index 37b0eeb..4043c3a 100644
+--- a/device_stack.go
++++ b/device_stack.go
+@@ -8,6 +8,7 @@ import (
+ 	"net/netip"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	E "github.com/metacubex/sing/common/exceptions"
+ 	M "github.com/metacubex/sing/common/metadata"
+@@ -33,7 +34,10 @@ const defaultNIC tcpip.NICID = 1
+ 
+ type StackDevice struct {
+ 	stack          *stack.Stack
+-	mtu            uint32
++	mtu            atomic.Uint32
++	pendingMTU     atomic.Uint32
++	mtuChanged     chan struct{}
++	mtuWorker      sync.WaitGroup
+ 	events         chan wgTun.Event
+ 	outbound       chan *stack.PacketBuffer
+ 	ctx            context.Context
+@@ -56,13 +60,14 @@ func NewStackDevice(localAddresses []netip.Prefix, mtu uint32) (*StackDevice, er
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	tunDevice := &StackDevice{
+ 		stack:          ipStack,
+-		mtu:            mtu,
++		mtuChanged:     make(chan struct{}, 1),
+ 		events:         make(chan wgTun.Event, 1),
+ 		outbound:       make(chan *stack.PacketBuffer, 256),
+ 		ctx:            ctx,
+ 		ctxCancel:      cancel,
+ 		localAddresses: make([]netip.Addr, 0, len(localAddresses)),
+ 	}
++	tunDevice.mtu.Store(mtu)
+ 	err := ipStack.CreateNIC(defaultNIC, (*wireEndpoint)(tunDevice))
+ 	if err != nil {
+ 		return nil, E.New(err.String())
+@@ -94,6 +99,8 @@ func NewStackDevice(localAddresses []netip.Prefix, mtu uint32) (*StackDevice, er
+ 	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &cOpt)
+ 	ipStack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: defaultNIC})
+ 	ipStack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: defaultNIC})
++	tunDevice.mtuWorker.Add(1)
++	go tunDevice.updateTCPMTU(ctx)
+ 	return tunDevice, nil
+ }
+ 
+@@ -230,7 +237,7 @@ func (w *StackDevice) Flush() error {
+ }
+ 
+ func (w *StackDevice) MTU() (int, error) {
+-	return int(w.mtu), nil
++	return int(w.mtu.Load()), nil
+ }
+ 
+ func (w *StackDevice) Name() (string, error) {
+@@ -244,6 +251,7 @@ func (w *StackDevice) Events() <-chan wgTun.Event {
+ func (w *StackDevice) Close() error {
+ 	w.closeOnce.Do(func() {
+ 		w.ctxCancel()
++		w.mtuWorker.Wait()
+ 		close(w.events)
+ 		w.stack.Close()
+ 		for _, endpoint := range w.stack.CleanupEndpoints() {
+@@ -263,10 +271,11 @@ var _ stack.LinkEndpoint = (*wireEndpoint)(nil)
+ type wireEndpoint StackDevice
+ 
+ func (ep *wireEndpoint) MTU() uint32 {
+-	return ep.mtu
++	return ep.mtu.Load()
+ }
+ 
+ func (ep *wireEndpoint) SetMTU(mtu uint32) {
++	_ = (*StackDevice)(ep).UpdateMTU(mtu)
+ }
+ 
+ func (ep *wireEndpoint) MaxHeaderLength() uint16 {
+diff --git a/stack_mtu.go b/stack_mtu.go
+new file mode 100644
+index 0000000..dcec3c8
+--- /dev/null
++++ b/stack_mtu.go
+@@ -0,0 +1,76 @@
++//go:build with_gvisor
++
++package wireguard
++
++import (
++	"context"
++	"errors"
++	"net"
++
++	"github.com/metacubex/gvisor/pkg/tcpip"
++	"github.com/metacubex/gvisor/pkg/tcpip/header"
++	"github.com/metacubex/gvisor/pkg/tcpip/stack"
++	"github.com/metacubex/gvisor/pkg/tcpip/transport/tcp"
++)
++
++func (w *StackDevice) UpdateMTU(mtu uint32) error {
++	if mtu < 576 || mtu > 65535 || w.addr6.Len() != 0 && mtu < 1280 {
++		return errors.New("invalid IP stack MTU")
++	}
++	if w.ctx.Err() != nil {
++		return net.ErrClosed
++	}
++	previous := w.mtu.Swap(mtu)
++	if mtu < previous {
++		// Keep the smallest pending reduction even if the link recovers before the worker runs.
++		for pending := w.pendingMTU.Load(); pending == 0 || mtu < pending; pending = w.pendingMTU.Load() {
++			if w.pendingMTU.CompareAndSwap(pending, mtu) {
++				break
++			}
++		}
++		select {
++		case w.mtuChanged <- struct{}{}:
++		default:
++		}
++	}
++	return nil
++}
++
++func (w *StackDevice) updateTCPMTU(ctx context.Context) {
++	defer w.mtuWorker.Done()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-w.mtuChanged:
++			mtu := w.pendingMTU.Swap(0)
++			if mtu == 0 {
++				continue
++			}
++			for _, endpoint := range w.stack.RegisteredEndpoints() {
++				if ctx.Err() != nil {
++					return
++				}
++				connection, ok := endpoint.(*tcp.Endpoint)
++				if !ok {
++					continue
++				}
++				info := connection.Info().(*stack.TransportEndpointInfo)
++				headerSize := uint32(header.IPv4MinimumSize)
++				if info.NetProto == header.IPv6ProtocolNumber {
++					headerSize = header.IPv6MinimumSize
++				}
++				connection.HandleError(localMTUError{mtu - headerSize}, nil)
++			}
++		}
++	}
++}
++
++// gVisor's TCP error handler takes the MTU after removing the IP header.
++type localMTUError struct{ mtu uint32 }
++
++func (localMTUError) Origin() tcpip.SockErrOrigin    { return tcpip.SockExtErrorOriginLocal }
++func (localMTUError) Type() uint8                    { return 0 }
++func (localMTUError) Code() uint8                    { return 0 }
++func (e localMTUError) Info() uint32                 { return e.mtu }
++func (localMTUError) Kind() stack.TransportErrorKind { return stack.PacketTooBigTransportError }
+diff --git a/stack_mtu_test.go b/stack_mtu_test.go
+new file mode 100644
+index 0000000..e4c89ce
+--- /dev/null
++++ b/stack_mtu_test.go
+@@ -0,0 +1,189 @@
++//go:build with_gvisor
++
++package wireguard
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestStackMTURetransmitsUnacknowledgedTCP(t *testing.T) {
++	for _, addresses := range [][2]string{{"10.33.0.1/24", "10.33.0.2/24"}, {"fd33::1/64", "fd33::2/64"}} {
++		t.Run(addresses[0], func(t *testing.T) {
++			t.Parallel()
++			client, err := NewStackDevice([]netip.Prefix{netip.MustParsePrefix(addresses[0])}, 1400)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer client.Close()
++			server, err := NewStackDevice([]netip.Prefix{netip.MustParsePrefix(addresses[1])}, 1400)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer server.Close()
++			var limit, largest atomic.Uint32
++			var blackhole atomic.Bool
++			limit.Store(1400)
++			dropped := make(chan struct{}, 1)
++			var workers sync.WaitGroup
++			pump := func(source, target *StackDevice) {
++				defer workers.Done()
++				packets, sizes := [][]byte{make([]byte, 65535)}, make([]int, 1)
++				for {
++					if _, err := source.Read(packets, sizes, 0); err != nil {
++						return
++					}
++					length := uint32(sizes[0])
++					if source == client {
++						if blackhole.Load() {
++							if length > 1300 {
++								select {
++								case dropped <- struct{}{}:
++								default:
++								}
++							}
++							continue
++						}
++						for value := largest.Load(); length > value; value = largest.Load() {
++							if largest.CompareAndSwap(value, length) {
++								break
++							}
++						}
++					}
++					if length > limit.Load() {
++						continue
++					}
++					if _, err := target.Write([][]byte{bytes.Clone(packets[0][:length])}, 0); err != nil {
++						return
++					}
++				}
++			}
++			workers.Add(2)
++			go pump(client, server)
++			go pump(server, client)
++			defer func() { client.Close(); server.Close(); workers.Wait() }()
++			address := netip.AddrPortFrom(netip.MustParsePrefix(addresses[1]).Addr(), 8080)
++			listener, err := server.ListenTCP(context.Background(), "tcp", address)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer listener.Close()
++			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++			defer cancel()
++			conn, err := client.DialTCP(ctx, "tcp", netip.AddrPort{}, address)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			peer, err := listener.Accept()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer peer.Close()
++			conn.SetDeadline(time.Now().Add(10 * time.Second))
++			peer.SetDeadline(time.Now().Add(10 * time.Second))
++			blackhole.Store(true)
++			payload := bytes.Repeat([]byte("unacknowledged"), 300)
++			if _, err := conn.Write(payload); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case <-dropped:
++			case <-ctx.Done():
++				t.Fatal("did not observe an unacknowledged large TCP segment")
++			}
++			limit.Store(1300)
++			if err := client.UpdateMTU(1300); err != nil {
++				t.Fatal(err)
++			}
++			if err := server.UpdateMTU(1300); err != nil {
++				t.Fatal(err)
++			}
++			blackhole.Store(false)
++			actual := make([]byte, len(payload))
++			if _, err := io.ReadFull(peer, actual); err != nil || !bytes.Equal(actual, payload) {
++				t.Fatalf("unacknowledged data did not recover: %v", err)
++			}
++			if _, err := peer.Write(payload); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := io.ReadFull(conn, actual); err != nil || !bytes.Equal(actual, payload) {
++				t.Fatalf("reverse transfer failed: %v", err)
++			}
++			limit.Store(1400)
++			if err := client.UpdateMTU(1400); err != nil {
++				t.Fatal(err)
++			}
++			if err := server.UpdateMTU(1400); err != nil {
++				t.Fatal(err)
++			}
++			largest.Store(0)
++			fresh, err := client.DialTCP(ctx, "tcp", netip.AddrPort{}, address)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer fresh.Close()
++			freshPeer, err := listener.Accept()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer freshPeer.Close()
++			fresh.SetDeadline(time.Now().Add(3 * time.Second))
++			freshPeer.SetDeadline(time.Now().Add(3 * time.Second))
++			if _, err := fresh.Write(payload); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := io.ReadFull(freshPeer, actual); err != nil || !bytes.Equal(actual, payload) {
++				t.Fatalf("new connection failed: %v", err)
++			}
++			if largest.Load() <= 1300 || largest.Load() > 1400 {
++				t.Fatalf("new connection used unexpected MTU %d", largest.Load())
++			}
++		})
++	}
++}
++
++func TestStackMTUValidationAndConcurrentClose(t *testing.T) {
++	for _, prefix := range []string{"10.33.0.1/24", "fd33::1/64"} {
++		t.Run(prefix, func(t *testing.T) {
++			device, err := NewStackDevice([]netip.Prefix{netip.MustParsePrefix(prefix)}, 1400)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer device.Close()
++			invalid := []uint32{0, 575, 65536}
++			if netip.MustParsePrefix(prefix).Addr().Is6() {
++				invalid = append(invalid, 1279)
++			}
++			for _, mtu := range invalid {
++				if err := device.UpdateMTU(mtu); err == nil {
++					t.Fatalf("accepted invalid MTU %d", mtu)
++				}
++			}
++			var workers sync.WaitGroup
++			for worker := 0; worker < 4; worker++ {
++				workers.Add(1)
++				go func() {
++					defer workers.Done()
++					for update := 0; update < 100; update++ {
++						_ = device.UpdateMTU(1300)
++						_, _ = device.MTU()
++						_ = device.UpdateMTU(1400)
++					}
++				}()
++			}
++			device.Close()
++			workers.Wait()
++			if err := device.UpdateMTU(1400); err != net.ErrClosed {
++				t.Fatalf("update after close: %v", err)
++			}
++		})
++	}
++}

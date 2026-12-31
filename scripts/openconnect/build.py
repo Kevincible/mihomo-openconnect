@@ -13,6 +13,8 @@ import tempfile
 import time
 import zipfile
 
+from prepare import MODFILE, prepare
+
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -25,12 +27,10 @@ def build(target_os, arch, destination):
     toolchain = output('go', 'env', 'GOVERSION')
     if toolchain != 'go'+lock['go']:
         raise RuntimeError('toolchain differs from upstream.lock.json')
-    module = json.loads(output('go', 'list', '-mod=readonly', '-m', '-json', 'github.com/sagernet/sing-openconnect'))
-    if module['Version'] != lock['openconnect']['version'] or module.get('Replace'):
-        raise RuntimeError('OpenConnect dependency differs from the lock file')
+    patches = prepare()
     timestamp = output('git', 'show', '-s', '--format=%cI', 'HEAD')
     epoch = int(output('git', 'show', '-s', '--format=%ct', 'HEAD'))
-    flags = ['-mod=readonly', '-trimpath', '-tags=with_gvisor', '-buildvcs=true',
+    flags = ['-mod=readonly', '-modfile='+MODFILE.as_posix(), '-trimpath', '-tags=with_gvisor', '-buildvcs=true',
              '-ldflags=-s -w -X github.com/metacubex/mihomo/constant.Version='+version+
              ' -X github.com/metacubex/mihomo/constant.MihomoName=mihomo-openconnect'+
              ' -X github.com/metacubex/mihomo/constant.BuildTime='+timestamp]
@@ -41,7 +41,7 @@ def build(target_os, arch, destination):
         root = Path(directory)
         binary = root / ('mihomo-openconnect.exe' if target_os == 'windows' else 'mihomo-openconnect')
         subprocess.run(['go', 'build', *flags, '-o', str(binary), '.'], env=env, check=True)
-        manifest = {'source_commit': source, 'inputs': lock, 'go': toolchain,
+        manifest = {'source_commit': source, 'inputs': lock, 'go': toolchain, 'patches': patches,
                     'target': {'os': target_os, 'arch': arch, 'CGO_ENABLED': '0', 'GOAMD64': 'v1'},
                     'flags': flags, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
         (root/'BUILD.json').write_text(json.dumps(manifest, indent=2)+'\n')

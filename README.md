@@ -59,12 +59,15 @@ See [the complete example](docs/openconnect/config.example.yaml) and [split rout
 ## Build
 
 ```sh
-# Use the exact Go version recorded in upstream.lock.json.
-go build -mod=readonly -tags with_gvisor -o bin/mihomo-openconnect .
+# Run at the repository root with the Go version from upstream.lock.json.
+python3 scripts/openconnect/prepare.py
+go build -mod=readonly -modfile=.build/openconnect/patched.mod -tags with_gvisor -o bin/mihomo-openconnect .
 ./bin/mihomo-openconnect -t -f docs/openconnect/config.example.yaml
 ```
 
-Configuration is validated without contacting the VPN. A session starts on first use and is shared by connections. Request cancellation does not cancel that session. Address/MTU changes close affected sockets and replace the IP stack; unchanged configurations preserve it. Disabling DTLS still permits TCP, UDP and DNS over TLS.
+Configuration is validated without contacting the VPN. A session starts on first use and is shared by connections. Request cancellation does not cancel that session. A change to the address or prefix set replaces the IP stack. With the prepared dependencies, MTU-only updates retain existing sockets. Disabling DTLS still permits TCP, UDP and DNS over TLS.
+
+The release builder runs [dependency preparation](docs/openconnect/maintenance.md#networking-patches) automatically. A plain `go build` uses the original dependencies and omits the DTLS probe, live MTU, UDP buffer and ARM64 race fixes.
 
 - [Configuration, authentication and lifecycle](docs/openconnect/usage.md)
 - [Upstream tracking, reproducible builds and rollback](docs/openconnect/maintenance.md)
@@ -75,7 +78,8 @@ Configuration is validated without contacting the VPN. A session starts on first
 
 ```sh
 docker build -t mihomo-openconnect-ocserv:test tests/openconnect/ocserv
-OPENCONNECT_INTEGRATION=1 go test -race -tags with_gvisor ./adapter/outbound \
+python3 scripts/openconnect/prepare.py
+OPENCONNECT_INTEGRATION=1 go test -mod=readonly -modfile=.build/openconnect/patched.mod -race -tags with_gvisor ./adapter/outbound \
   -run TestOpenConnectIntegration -count=1 -v -timeout 12m
 ```
 

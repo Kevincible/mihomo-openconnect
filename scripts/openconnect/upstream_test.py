@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from upstream import select_library, fingerprint, find_release, run
+from prepare import patch_hashes
 from publish import publish, TARGETS
 
 
@@ -87,6 +88,17 @@ class PublicationGuardTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'mixed source'):
                 publish('unused/repo','unused',root)
 
+    def test_missing_patches_cannot_publish(self):
+        lock = json.loads(Path('upstream.lock.json').read_text())
+        source = run('git', 'rev-parse', 'HEAD')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for system, arch in TARGETS:
+                (root / f'mihomo-openconnect-{system}-{arch}.json').write_text(json.dumps({
+                    'target': {'os': system, 'arch': arch}, 'source_commit': source, 'inputs': lock}))
+            with self.assertRaisesRegex(RuntimeError, 'dependency patches'):
+                publish('unused/repo', 'unused', root)
+
 
 class DraftReleaseTest(unittest.TestCase):
     @patch('upstream.pages')
@@ -116,12 +128,13 @@ class PublishMutationResponseTest(unittest.TestCase):
         find_mock.return_value = None
         run_mock.side_effect = [source, source+'\trefs/heads/main', '', '', ''] + ['{}'] * 14
         api_mock.side_effect = [{'id':123, 'assets':[], 'draft':True}, {'draft':False}]
+        patches = {name: {'patch_sha256': digest} for name, digest in patch_hashes().items()}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for system, arch in TARGETS:
                 name = f"mihomo-openconnect-{lock['release']}-{system}-{arch}"
                 (root/(name+'.json')).write_text(json.dumps({
-                    'target':{'os':system,'arch':arch},'source_commit':source,'inputs':lock}))
+                    'target':{'os':system,'arch':arch},'source_commit':source,'inputs':lock,'patches':patches}))
                 (root/(name+('.zip' if system=='windows' else '.tar.gz'))).write_bytes(b'fixture')
             publish('owner/repo', source, root)
         find_mock.assert_called_once()

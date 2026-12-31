@@ -1,0 +1,68 @@
+diff --git a/stack_gvisor_udp.go b/stack_gvisor_udp.go
+index aba338d..00ed28d 100644
+--- a/stack_gvisor_udp.go
++++ b/stack_gvisor_udp.go
+@@ -45,6 +45,7 @@ func (f *UDPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pac
+ 		proto = header.IPv4ProtocolNumber
+ 	}
+ 	gBuffer := pkt.Data().ToBuffer()
++	defer gBuffer.Release()
+ 	sBuffer := buf.NewSize(int(gBuffer.Size()))
+ 	gBuffer.Apply(func(view *buffer.View) {
+ 		sBuffer.Write(view.AsSlice())
+diff --git a/stack_gvisor_udp_buffer_test.go b/stack_gvisor_udp_buffer_test.go
+new file mode 100644
+index 0000000..a304772
+--- /dev/null
++++ b/stack_gvisor_udp_buffer_test.go
+@@ -0,0 +1,50 @@
++//go:build with_gvisor
++
++package tun
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/gvisor/pkg/buffer"
++	"github.com/metacubex/gvisor/pkg/tcpip"
++	"github.com/metacubex/gvisor/pkg/tcpip/stack"
++	"github.com/metacubex/sing/common/buf"
++	M "github.com/metacubex/sing/common/metadata"
++	N "github.com/metacubex/sing/common/network"
++)
++
++type udpBufferHandler struct {
++	Handler
++	payload *buf.Buffer
++}
++
++func (h *udpBufferHandler) NewPacket(_ context.Context, _ netip.AddrPort, packet *buf.Buffer, _ M.Metadata, _ func(N.PacketConn) N.PacketWriter) {
++	h.payload = packet
++}
++
++func TestUDPForwarderReleasesClonedBuffer(t *testing.T) {
++	h := new(udpBufferHandler)
++	f := NewUDPForwarder(t.Context(), nil, h)
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte("udp"))})
++	defer pkt.DecRef()
++	id := stack.TransportEndpointID{
++		LocalAddress:  tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
++		RemoteAddress: tcpip.AddrFrom4([4]byte{10, 0, 0, 2}),
++	}
++	before, ok := pkt.Data().PullUp(3)
++	if !ok || !f.HandlePacket(id, pkt) || h.payload == nil {
++		t.Fatal("packet not forwarded")
++	}
++	defer h.payload.Release()
++	// PullUp copies a shared chunk. The forwarder's temporary clone must be gone.
++	after, ok := pkt.Data().PullUp(3)
++	if !ok || &before[0] != &after[0] {
++		t.Fatal("forwarder retained a reference to the packet buffer")
++	}
++	after[0] = 'x'
++	if string(h.payload.Bytes()) != "udp" {
++		t.Fatal("forwarded payload aliases the packet buffer")
++	}
++}

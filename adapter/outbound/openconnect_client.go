@@ -44,6 +44,23 @@ func (s *openConnectStack) hasAddresses(addresses []netip.Prefix) bool {
 	return true
 }
 
+// The caller holds OpenConnect.mu. A stack without live MTU support still
+// follows the full replacement path when built with an unpatched dependency.
+func (s *openConnectStack) tryUpdateMTU(config oc.TunnelConfiguration) (bool, error) {
+	if !s.hasAddresses(config.Addresses) {
+		return false, nil
+	}
+	updater, ok := s.device.(interface{ UpdateMTU(uint32) error })
+	if !ok {
+		return false, nil
+	}
+	if err := updater.UpdateMTU(config.MTU); err != nil {
+		return false, err
+	}
+	s.mtu = config.MTU
+	return true, nil
+}
+
 func (o *OpenConnect) start() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -118,6 +135,15 @@ func (o *OpenConnect) configureStackLocked() (*openConnectStack, error) {
 		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().IsMulticast() {
 			return nil, errors.New("openconnect server supplied an invalid tunnel address")
 		}
+		if prefix.Addr().Is6() && config.MTU < 1280 {
+			return nil, errors.New("openconnect IPv6 tunnel MTU must be at least 1280")
+		}
+	}
+	if updated, err := o.stack.tryUpdateMTU(config); err != nil {
+		return nil, err
+	} else if updated {
+		log.Infoln("[OpenConnect](%s) tunnel MTU changed to %d, keeping existing connections", o.Name(), config.MTU)
+		return o.stack, nil
 	}
 	device, err := newIPStack(o.option.IPStack, config.Addresses, config.MTU)
 	if err != nil {

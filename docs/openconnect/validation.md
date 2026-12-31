@@ -12,7 +12,9 @@ The release gates are defined in [Validate](../../.github/workflows/validate.yml
 | Gateway proxy chain | Real HTTP CONNECT proxy in front of the VPN; all application transports traverse that VPN. |
 | Cancellation and concurrency | Eight concurrent dials after a canceled dial, one shared stack, concurrent repeated Close. |
 | Reconnect and configuration | Session restart with unchanged stack, container pause/resume, server restart, address and MTU replacement, old connection closure and new traffic. |
-| Data races | Integration suite runs with `-race`. |
+| MTU changes | DTLS echo latency, loss, cancellation and compressed traffic. IPv4/IPv6 TCP retransmission after a reduction, subsequent increase, concurrent close and stack replacement fallback. |
+| Buffer and atomic operations | The UDP forwarder releases its cloned reference and delivers independent bytes. ARM64 race tests cover both CAS outcomes. |
+| Data races | The dependency tests and integration suite run with `-race`. |
 | Existing Mihomo functions | Adapter/group/provider, configuration/cycle detection, DNS, rules, OpenVPN, VLESS, Snell, JLS, ShadowTLS, TLSMirror and Hysteria regression suites on Linux/macOS. |
 | Targets | CLI builds for Linux/macOS/Windows amd64 and arm64, plus build without gVisor. |
 | Update/release guards | Git-history tests cover old tags, branch updates, tag promotion, rewritten history, input idempotency, incomplete platform sets and mixed-source artifacts. |
@@ -23,7 +25,7 @@ Local execution on macOS arm64 also exercises the actual adapter through loopbac
 
 This repository delivers the generic outbound, complete versioned Go source and CLI releases. The original plan places company policy updates, keychain/interactive UI, system service management and whale-nio's C ABI/XCFramework packaging in their existing host components.
 
-For whale-nio, pin the source tag in `ThirdParty/MihomoCore/go.mod`, retain its protobuf replacement and build with `with_gvisor`. Use its existing c-archive → XCFramework flow so Mihomo and sing-openconnect share one Go runtime. The existing Swift/Go packet framing and packetFlow entry stack do not change. Manage the system Packet Tunnel MTU separately from the negotiated outbound VPN MTU.
+For whale-nio, pin the source tag in the `Vendor/mihomo-openconnect` submodule, prepare the dependencies in the build copy and use the generated module file with `with_gvisor`. Use the existing c-archive → XCFramework flow so Mihomo and sing-openconnect share one Go runtime. Manage the system Packet Tunnel MTU separately from the negotiated outbound VPN MTU.
 
 Before deploying to a real company gateway or iOS, validate that environment's authentication, iOS arm64/simulator linking, company DNS/rules, ordinary proxies, sleep/wake, network transitions, resource release and peak extension memory. These checks require the host app and gateway; a CLI/ocserv result is not evidence that those environments have passed.
 

@@ -1,0 +1,558 @@
+diff --git a/anyconnect_session.go b/anyconnect_session.go
+index b03940e..8d30485 100644
+--- a/anyconnect_session.go
++++ b/anyconnect_session.go
+@@ -423,8 +423,8 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
+ 	for s.ctx.Err() == nil && s.active.Load() {
+ 		negotiation := *s.dtlsNegotiation
+ 		negotiation.MTU = s.currentMTU()
+-		channel := newAnyConnectDTLS(s.ctx, negotiation, func(packetBuffer *buf.Buffer) {
+-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
++		channel := newAnyConnectDTLS(s.ctx, negotiation, func(ctx context.Context, packetBuffer *buf.Buffer) {
++			s.client.pushIncomingDataPacketContext(ctx, packetBuffer)
+ 		})
+ 		s.dtlsAccess.Lock()
+ 		if !s.active.Load() {
+@@ -479,11 +479,13 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
+ 			retryDelay = clientReconnectInitialBackoff
+ 			continue
+ 		}
++		if !fallbackLogged && E.IsMulti(dtlsErr, errDTLSMTUProbeFailed) && s.client.options.OnDTLSMTUProbeFailure != nil {
++			s.client.options.OnDTLSMTUProbeFailure()
++		}
+ 		if s.client.options.Logger != nil {
+ 			if fallbackLogged {
+ 				s.client.options.Logger.DebugContext(s.ctx, "DTLS retry failed; CSTP remains active: ", dtlsErr)
+ 			} else {
+-				fallbackLogged = true
+ 				if dtlsErr == nil {
+ 					s.client.options.Logger.WarnContext(s.ctx, "DTLS stopped; retrying while CSTP remains active")
+ 				} else {
+@@ -491,6 +493,7 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
+ 				}
+ 			}
+ 		}
++		fallbackLogged = true
+ 		retryTimer := time.NewTimer(retryDelay)
+ 		select {
+ 		case <-s.ctx.Done():
+diff --git a/dtls_mtu.go b/dtls_mtu.go
+index 034ea3b..7f87e4f 100644
+--- a/dtls_mtu.go
++++ b/dtls_mtu.go
+@@ -9,120 +9,125 @@ import (
+ 	E "github.com/sagernet/sing/common/exceptions"
+ )
+ 
+-const (
+-	anyConnectDTLSMTUProbeInterval = 50 * time.Millisecond
+-	anyConnectDTLSMTUProbeTimeout  = 10 * time.Second
+-	anyConnectDTLSMTUProbeRetries  = 6
+-)
++const anyConnectDTLSMTUProbeTimeout = 10 * time.Second
++
++var errDTLSMTUProbeFailed = E.New("DTLS MTU probe received no valid response")
+ 
+-// Upstream probe_mtu sends padded DTLS DPD requests and binary-searches for the largest echoed payload between the IP minimum and the negotiated tunnel MTU.
+-func detectAnyConnectDTLSMTU(ctx context.Context, conn net.Conn, minimum int, maximum int) (detected int, err error) {
+-	if minimum <= 0 || maximum <= minimum {
+-		return 0, nil
++func (c *anyConnectDTLSChannel) detectMTU(conn net.Conn) (detected int, err error) {
++	minimum, maximum := c.negotiation.MinimumMTU, c.negotiation.MTU
++	if minimum <= 0 || maximum < minimum {
++		return 0, errDTLSMTUProbeFailed
+ 	}
++	ctx, cancel := context.WithTimeout(c.ctx, anyConnectDTLSMTUProbeTimeout)
++	interrupted := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() {
++		_ = conn.Close()
++		close(interrupted)
++	})
+ 	defer func() {
+-		deadlineErr := conn.SetDeadline(time.Time{})
+-		if deadlineErr != nil && err == nil {
+-			err = E.Cause(deadlineErr, "clear AnyConnect DTLS MTU probe deadline")
++		if !stop() {
++			<-interrupted
++		}
++		if ctx.Err() != nil {
++			err = ctx.Err()
++		}
++		cancel()
++		if deadlineErr := conn.SetDeadline(time.Time{}); deadlineErr != nil && err == nil {
++			err = E.Cause(deadlineErr, "clear DTLS MTU probe deadline")
++		}
++		if err != nil {
++			detected = 0
+ 		}
+ 	}()
++
+ 	payload := make([]byte, maximum+1)
+ 	for i := range payload {
+ 		payload[i] = 0x5a
+ 	}
+ 	payload[0] = cstpPacketDPDRequest
+-	response := make([]byte, maximum+1)
+-	probeDeadline := time.Now().Add(anyConnectDTLSMTUProbeTimeout)
+-	lower := minimum
+-	upper := maximum
+-	candidate := maximum
+-	for lower < upper && time.Now().Before(probeDeadline) {
+-		if ctx.Err() != nil {
+-			return 0, ctx.Err()
++	response := make([]byte, max(16384, maximum)+1)
++	confirmed, rtt, err := c.probeMTU(ctx, conn, payload[:minimum+1], response,
++		[]time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second})
++	if err != nil {
++		return 0, err
++	}
++	if !confirmed {
++		return 0, errDTLSMTUProbeFailed
++	}
++	lower, upper := minimum, maximum
++	wait := max(250*time.Millisecond, 3*rtt)
++	deadline, _ := ctx.Deadline()
++	for candidate := maximum; lower < upper; candidate = (lower + upper + 1) / 2 {
++		// An incomplete probe must not turn the remaining time budget into an MTU limit.
++		if time.Until(deadline) < wait {
++			break
+ 		}
+-		successful, probeErr := probeAnyConnectDTLSMTUCandidate(
+-			ctx,
+-			conn,
+-			payload[:candidate+1],
+-			response,
+-			probeDeadline,
+-		)
++		success, _, probeErr := c.probeMTU(ctx, conn, payload[:candidate+1], response, []time.Duration{wait, wait})
+ 		if probeErr != nil {
+ 			return 0, probeErr
+ 		}
+-		if successful {
++		if success {
+ 			lower = candidate
+ 		} else {
+ 			upper = candidate - 1
+ 		}
+-		if lower >= upper {
+-			break
+-		}
+-		candidate = (lower + upper + 1) / 2
+ 	}
+ 	return lower, nil
+ }
+ 
+-func probeAnyConnectDTLSMTUCandidate(
+-	ctx context.Context,
+-	conn net.Conn,
+-	payload []byte,
+-	response []byte,
+-	probeDeadline time.Time,
+-) (bool, error) {
+-	for range anyConnectDTLSMTUProbeRetries {
+-		if ctx.Err() != nil {
+-			return false, ctx.Err()
++func (c *anyConnectDTLSChannel) probeMTU(ctx context.Context, conn net.Conn, payload, response []byte, waits []time.Duration) (bool, time.Duration, error) {
++	started := time.Now()
++	deadline, _ := ctx.Deadline()
++	for _, wait := range waits {
++		if err := ctx.Err(); err != nil {
++			return false, 0, err
+ 		}
+-		attemptDeadline := time.Now().Add(anyConnectDTLSMTUProbeInterval)
+-		if attemptDeadline.After(probeDeadline) {
+-			attemptDeadline = probeDeadline
++		attemptDeadline := time.Now().Add(wait)
++		if attemptDeadline.After(deadline) {
++			attemptDeadline = deadline
+ 		}
+-		err := conn.SetWriteDeadline(attemptDeadline)
+-		if err != nil {
+-			return false, E.Cause(err, "set AnyConnect DTLS MTU probe write deadline")
++		if err := conn.SetDeadline(attemptDeadline); err != nil {
++			return false, 0, err
+ 		}
+ 		n, err := conn.Write(payload)
++		if E.IsMulti(err, syscall.EMSGSIZE) {
++			return false, 0, nil
++		}
+ 		if err != nil {
+-			if E.IsMulti(err, syscall.EMSGSIZE) {
+-				return false, nil
++			if E.IsTimeout(err) {
++				continue
+ 			}
+-			if ctx.Err() != nil {
+-				return false, ctx.Err()
+-			}
+-			return false, E.Cause(err, "write AnyConnect DTLS MTU probe")
++			return false, 0, err
+ 		}
+ 		if n != len(payload) {
+-			return false, E.New("short AnyConnect DTLS MTU probe write: wrote ", n, " of ", len(payload), " bytes")
++			return false, 0, E.New("short DTLS MTU probe write")
+ 		}
+ 		for time.Now().Before(attemptDeadline) {
+-			err = conn.SetReadDeadline(attemptDeadline)
+-			if err != nil {
+-				return false, E.Cause(err, "set AnyConnect DTLS MTU probe read deadline")
+-			}
+ 			n, err = conn.Read(response)
+ 			if err != nil {
+ 				if E.IsTimeout(err) {
+ 					break
+ 				}
+-				if ctx.Err() != nil {
+-					return false, ctx.Err()
+-				}
+-				return false, E.Cause(err, "read AnyConnect DTLS MTU probe response")
++				return false, 0, err
++			}
++			if n == 0 {
++				continue
+ 			}
+ 			if n == len(payload) && response[0] == cstpPacketDPDResponse {
+-				return true, nil
++				// Measure from the first send: a response may belong to an earlier retry.
++				return true, time.Since(started), nil
+ 			}
+-			if n > 0 && response[0] == cstpPacketDPDRequest {
+-				n, err = conn.Write([]byte{cstpPacketDPDResponse})
+-				if err != nil {
+-					return false, E.Cause(err, "answer AnyConnect DTLS DPD during MTU probing")
++			switch response[0] {
++			case cstpPacketDPDRequest:
++				if n, err := conn.Write([]byte{cstpPacketDPDResponse}); err != nil || n != 1 {
++					return false, 0, E.New("answer DTLS DPD during MTU probe: ", err)
+ 				}
+-				if n != 1 {
+-					return false, E.New("short AnyConnect DTLS DPD response during MTU probing: wrote ", n, " of 1 byte")
++			case cstpPacketData, cstpPacketCompressed:
++				if err := c.receiveDataPacket(ctx, newPacketBufferFrom(response[:n])); err != nil {
++					return false, 0, err
+ 				}
+ 			}
+ 		}
+ 	}
+-	return false, nil
++	return false, 0, nil
+ }
+diff --git a/dtls_mtu_test.go b/dtls_mtu_test.go
+new file mode 100644
+index 0000000..a30dbc9
+--- /dev/null
++++ b/dtls_mtu_test.go
+@@ -0,0 +1,188 @@
++package openconnect
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common/buf"
++)
++
++type mtuProbeLink struct {
++	mtu          int
++	rtt          time.Duration
++	dropFirst    bool
++	data         []byte
++	baselineOnly bool
++}
++
++func newMTUProbeLink(t *testing.T, link mtuProbeLink) net.Conn {
++	t.Helper()
++	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn, err := net.Dial("udp4", server.LocalAddr().String())
++	if err != nil {
++		server.Close()
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	var workers sync.WaitGroup
++	workers.Add(1)
++	go func() {
++		defer workers.Done()
++		payload := make([]byte, 65536)
++		attempts := make(map[int]int)
++		for {
++			n, source, err := server.ReadFrom(payload)
++			if err != nil {
++				return
++			}
++			if n == 0 || payload[0] != cstpPacketDPDRequest {
++				continue
++			}
++			attempts[n]++
++			if attempts[n] == 1 && len(link.data) > 0 {
++				_, _ = server.WriteTo(link.data, source)
++			}
++			if n-1 > link.mtu || link.dropFirst && attempts[n] == 1 || link.baselineOnly && n != 577 {
++				continue
++			}
++			response := bytes.Clone(payload[:n])
++			response[0] = cstpPacketDPDResponse
++			workers.Add(1)
++			go func() {
++				defer workers.Done()
++				timer := time.NewTimer(link.rtt)
++				defer timer.Stop()
++				select {
++				case <-ctx.Done():
++				case <-timer.C:
++					_, _ = server.WriteTo(response, source)
++				}
++			}()
++		}
++	}()
++	t.Cleanup(func() { cancel(); conn.Close(); server.Close(); workers.Wait() })
++	return conn
++}
++
++func TestDTLSMTUProbeLatencyAndLoss(t *testing.T) {
++	for _, test := range []struct {
++		name string
++		link mtuProbeLink
++		want int
++	}{
++		{"20ms", mtuProbeLink{mtu: 1400, rtt: 20 * time.Millisecond}, 1400},
++		{"150ms", mtuProbeLink{mtu: 1400, rtt: 150 * time.Millisecond}, 1400},
++		{"450ms-delayed-replies", mtuProbeLink{mtu: 1400, rtt: 450 * time.Millisecond}, 1400},
++		{"1200ms-delayed-replies", mtuProbeLink{mtu: 1400, rtt: 1200 * time.Millisecond}, 1400},
++		{"lost-first-probe", mtuProbeLink{mtu: 1400, rtt: 20 * time.Millisecond, dropFirst: true}, 1400},
++		{"smaller-link", mtuProbeLink{mtu: 1300, rtt: 20 * time.Millisecond}, 1300},
++		{"minimum-link", mtuProbeLink{mtu: 576, rtt: 20 * time.Millisecond}, 576},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			channel := newAnyConnectDTLS(t.Context(), cstpDTLSNegotiation{MinimumMTU: 576, MTU: 1400}, nil)
++			defer channel.cancel()
++			started := time.Now()
++			got, err := channel.detectMTU(newMTUProbeLink(t, test.link))
++			if err != nil || got != test.want {
++				t.Fatalf("MTU = %d, error = %v; want %d", got, err, test.want)
++			}
++			t.Logf("MTU=%d RTT=%s elapsed=%s", got, test.link.rtt, time.Since(started))
++		})
++	}
++}
++
++func TestDTLSMTUProbeNoResponseAndCancellation(t *testing.T) {
++	for _, timeout := range []time.Duration{0, 80 * time.Millisecond, anyConnectDTLSMTUProbeTimeout} {
++		t.Run(timeout.String(), func(t *testing.T) {
++			t.Parallel()
++			ctx := t.Context()
++			if timeout > 0 {
++				var cancel context.CancelFunc
++				ctx, cancel = context.WithTimeout(ctx, timeout)
++				defer cancel()
++			}
++			link := mtuProbeLink{}
++			if timeout == anyConnectDTLSMTUProbeTimeout {
++				link = mtuProbeLink{mtu: 1400, rtt: time.Second, baselineOnly: true}
++			}
++			channel := newAnyConnectDTLS(ctx, cstpDTLSNegotiation{MinimumMTU: 576, MTU: 1400}, nil)
++			defer channel.cancel()
++			started := time.Now()
++			mtu, err := channel.detectMTU(newMTUProbeLink(t, link))
++			if timeout == anyConnectDTLSMTUProbeTimeout && err == nil {
++				if mtu != 576 {
++					t.Fatalf("used unconfirmed MTU %d", mtu)
++				}
++			} else if err == nil || mtu != 0 {
++				t.Fatalf("MTU=%d error=%v; expected failure", mtu, err)
++			}
++			if timeout == 0 && !errors.Is(err, errDTLSMTUProbeFailed) {
++				t.Fatal(err)
++			}
++			limit := 4 * time.Second
++			if timeout > 0 {
++				limit = timeout + 500*time.Millisecond
++			}
++			if time.Since(started) > limit {
++				t.Fatalf("probe exceeded deadline: %s", time.Since(started))
++			}
++		})
++	}
++}
++
++func TestDTLSMTUProbeDeliversBusinessData(t *testing.T) {
++	for _, compressed := range []bool{false, true} {
++		t.Run(map[bool]string{false: "plain", true: "compressed"}[compressed], func(t *testing.T) {
++			payload := bytes.Repeat([]byte("heartbeat"), 100)
++			frame := append([]byte{cstpPacketData}, payload...)
++			compression := anyConnectCompressionNone
++			if compressed {
++				compression = anyConnectCompressionLZS
++				encoded, ok := compressAnyConnectStatelessPacket(compression, payload)
++				if !ok {
++					t.Fatal("compression failed")
++				}
++				frame = append([]byte{cstpPacketCompressed}, encoded.Bytes()...)
++				encoded.Release()
++			}
++			var received [][]byte
++			channel := newAnyConnectDTLS(t.Context(), cstpDTLSNegotiation{MinimumMTU: 576, MTU: 1400, Compression: compression}, func(_ context.Context, packet *buf.Buffer) {
++				received = append(received, bytes.Clone(packet.Bytes()))
++				packet.Release()
++			})
++			defer channel.cancel()
++			mtu, err := channel.detectMTU(newMTUProbeLink(t, mtuProbeLink{mtu: 1400, rtt: 20 * time.Millisecond, data: frame}))
++			if err != nil || mtu != 1400 || len(received) != 2 {
++				t.Fatalf("MTU=%d received=%d error=%v", mtu, len(received), err)
++			}
++			for _, actual := range received {
++				if !bytes.Equal(payload, actual) {
++					t.Fatal("business packet corrupted")
++				}
++			}
++		})
++	}
++}
++
++func TestDTLSMTUProbeCancellationUnblocksFullReceiveQueue(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
++	defer cancel()
++	channel := newAnyConnectDTLS(ctx, cstpDTLSNegotiation{MinimumMTU: 576, MTU: 1400}, func(ctx context.Context, packet *buf.Buffer) {
++		defer packet.Release()
++		<-ctx.Done()
++	})
++	defer channel.cancel()
++	mtu, err := channel.detectMTU(newMTUProbeLink(t, mtuProbeLink{mtu: 1400, data: []byte{cstpPacketData, 0x45}}))
++	if mtu != 0 || !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("MTU=%d error=%v", mtu, err)
++	}
++}
+diff --git a/dtls_session.go b/dtls_session.go
+index 5d26e4e..94db61f 100644
+--- a/dtls_session.go
++++ b/dtls_session.go
+@@ -16,7 +16,7 @@ type anyConnectDTLSChannel struct {
+ 	ctx             context.Context
+ 	cancel          context.CancelFunc
+ 	negotiation     cstpDTLSNegotiation
+-	deliver         func(*buf.Buffer)
++	deliver         func(context.Context, *buf.Buffer)
+ 	done            chan error
+ 	doneOnce        sync.Once
+ 	access          sync.RWMutex
+@@ -37,7 +37,7 @@ type anyConnectDTLSChannel struct {
+ func newAnyConnectDTLS(
+ 	ctx context.Context,
+ 	negotiation cstpDTLSNegotiation,
+-	deliver func(*buf.Buffer),
++	deliver func(context.Context, *buf.Buffer),
+ ) *anyConnectDTLSChannel {
+ 	channelCtx, cancel := context.WithCancel(ctx)
+ 	return &anyConnectDTLSChannel{
+@@ -67,13 +67,13 @@ func (c *anyConnectDTLSChannel) Start() error {
+ 		c.terminate(err)
+ 		return err
+ 	}
+-	detectedMTU, err := detectAnyConnectDTLSMTU(c.ctx, conn, c.negotiation.MinimumMTU, c.negotiation.MTU)
++	detectedMTU, err := c.detectMTU(conn)
+ 	if err != nil {
+ 		closeErr := conn.Close()
+ 		if E.IsClosed(closeErr) {
+ 			closeErr = nil
+ 		}
+-		err = E.Errors(err, closeErr)
++		err = E.Errors(errDTLSMTUProbeFailed, err, closeErr)
+ 		c.terminate(err)
+ 		return err
+ 	}
+@@ -201,12 +201,10 @@ func (c *anyConnectDTLSChannel) readLoop() {
+ 		packetBuffer.Extend(n)
+ 		c.lastReceived.Store(time.Now().UnixNano())
+ 		switch packetBuffer.Byte(0) {
+-		case cstpPacketData:
+-			packetBuffer.Advance(1)
+-			if c.deliver != nil {
+-				c.deliver(packetBuffer)
+-			} else {
+-				packetBuffer.Release()
++		case cstpPacketData, cstpPacketCompressed:
++			if err := c.receiveDataPacket(c.ctx, packetBuffer); err != nil {
++				c.terminate(err)
++				return
+ 			}
+ 		case cstpPacketDPDRequest:
+ 			packetBuffer.Release()
+@@ -216,26 +214,6 @@ func (c *anyConnectDTLSChannel) readLoop() {
+ 			}
+ 		case cstpPacketDPDResponse, cstpPacketKeepalive:
+ 			packetBuffer.Release()
+-		case cstpPacketCompressed:
+-			if c.negotiation.Compression == anyConnectCompressionNone {
+-				packetBuffer.Release()
+-				c.terminate(E.Extend(ErrProtocolNotSupported, "received compressed DTLS packet without negotiated compression"))
+-				return
+-			}
+-			packetBuffer.Advance(1)
+-			decompressedPacket, decompressErr := decompressAnyConnectStatelessPacket(c.negotiation.Compression, packetBuffer.Bytes(), maximumPayloadSize)
+-			packetBuffer.Release()
+-			if decompressErr != nil {
+-				if c.negotiation.Logger != nil {
+-					c.negotiation.Logger.DebugContext(c.ctx, "Ignoring invalid ", c.negotiation.Compression.String(), "-compressed DTLS packet: ", decompressErr)
+-				}
+-				continue
+-			}
+-			if c.deliver != nil {
+-				c.deliver(decompressedPacket)
+-			} else {
+-				decompressedPacket.Release()
+-			}
+ 		default:
+ 			packetBuffer.Release()
+ 			// Upstream dtls_mainloop ignores unknown packet types because some OpenSSL versions return out-of-order record garbage in non-blocking mode.
+@@ -243,6 +221,32 @@ func (c *anyConnectDTLSChannel) readLoop() {
+ 	}
+ }
+ 
++func (c *anyConnectDTLSChannel) receiveDataPacket(ctx context.Context, packet *buf.Buffer) error {
++	compressed := packet.Byte(0) == cstpPacketCompressed
++	packet.Advance(1)
++	if compressed {
++		if c.negotiation.Compression == anyConnectCompressionNone {
++			packet.Release()
++			return E.Extend(ErrProtocolNotSupported, "received compressed DTLS packet without negotiated compression")
++		}
++		decoded, err := decompressAnyConnectStatelessPacket(c.negotiation.Compression, packet.Bytes(), max(16384, c.negotiation.MTU))
++		packet.Release()
++		if err != nil {
++			if c.negotiation.Logger != nil {
++				c.negotiation.Logger.DebugContext(ctx, "Ignoring invalid compressed DTLS packet: ", err)
++			}
++			return nil
++		}
++		packet = decoded
++	}
++	if c.deliver != nil {
++		c.deliver(ctx, packet)
++	} else {
++		packet.Release()
++	}
++	return nil
++}
++
+ func (c *anyConnectDTLSChannel) Close() error {
+ 	c.terminate(nil)
+ 	c.waitGroup.Wait()
+diff --git a/options.go b/options.go
+index f09abdb..d2ce301 100644
+--- a/options.go
++++ b/options.go
+@@ -124,4 +124,5 @@ type ClientOptions struct {
+ 	ProxiedDialer                  bool
+ 	Logger                         logger.ContextLogger
+ 	OnTunnelConfiguration          func(event TunnelConfigurationEvent) error
++	OnDTLSMTUProbeFailure          func()
+ }

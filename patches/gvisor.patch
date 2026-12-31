@@ -1,0 +1,34 @@
+diff --git a/pkg/sync/race_arm64.s b/pkg/sync/race_arm64.s
+index c4192e8..7470403 100644
+--- a/pkg/sync/race_arm64.s
++++ b/pkg/sync/race_arm64.s
+@@ -21,7 +21,7 @@
+ TEXT ·RaceUncheckedAtomicCompareAndSwapUintptr(SB),NOSPLIT,$0-25
+ 	MOVD ptr+0(FP), R0
+ 	MOVD old+8(FP), R1
+-	MOVD new+16(FP), R1
++	MOVD new+16(FP), R2
+ again:
+ 	LDAXR (R0), R3
+ 	CMP R1, R3
+diff --git a/pkg/sync/race_arm64_test.go b/pkg/sync/race_arm64_test.go
+new file mode 100644
+index 0000000..d075e81
+--- /dev/null
++++ b/pkg/sync/race_arm64_test.go
+@@ -0,0 +1,15 @@
++//go:build race && arm64
++
++package sync
++
++import "testing"
++
++func TestRaceUncheckedAtomicCompareAndSwapUintptr(t *testing.T) {
++	value := uintptr(17)
++	if RaceUncheckedAtomicCompareAndSwapUintptr(&value, 23, 17) || value != 17 {
++		t.Fatalf("mismatched old value changed the word to %d", value)
++	}
++	if !RaceUncheckedAtomicCompareAndSwapUintptr(&value, 17, 42) || value != 42 {
++		t.Fatalf("matched old value did not store the new word, got %d", value)
++	}
++}

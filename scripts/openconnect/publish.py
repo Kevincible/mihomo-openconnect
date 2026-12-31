@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import subprocess
 from urllib.parse import urlencode
+from prepare import patch_hashes
 from upstream import api, find_release, run
 
 TARGETS = {(system, arch) for system in ('linux','darwin','windows') for arch in ('amd64','arm64')}
@@ -19,9 +20,12 @@ def publish(repo, base, directory):
     manifests = [json.loads(p.read_text()) for p in sorted(directory.glob('mihomo-openconnect-*.json'))]
     if {(m['target']['os'],m['target']['arch']) for m in manifests} != TARGETS or len(manifests) != len(TARGETS):
         raise RuntimeError('release requires all six platform manifests')
+    expected = patch_hashes()
     for manifest in manifests:
         if manifest['source_commit'] != source or manifest['inputs'] != lock:
             raise RuntimeError('mixed source commits or dependency inputs in artifacts')
+        if {name: data['patch_sha256'] for name, data in manifest.get('patches', {}).items()} != expected:
+            raise RuntimeError('missing or mismatched dependency patches in artifacts')
         if not version:
             raise RuntimeError('release inputs have not been prepared')
         target = manifest['target']

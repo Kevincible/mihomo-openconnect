@@ -57,7 +57,9 @@ Each proxy owns one library client and one IP stack. Construction does not authe
 
 The current tunnel address and MTU must match the active stack before a connection is returned. Configuration notifications are asynchronous, so queued notification payloads are never used to roll back a newer configuration. The bounded receive backlog is drained when the stack is replaced. Packet reads that span a stack replacement are discarded; IP source/destination checks prevent packets for a previous address from entering the new stack. Packet memory is copied through the library's public API and its queue remains bounded.
 
-Protocol keepalive, backoff, DTLS fallback and reconnection belong to sing-openconnect. Transport interruptions can lose UDP packets and TCP may retransmit. If addresses or MTU change, existing sockets are closed; this is not seamless migration. Rekeying with unchanged addresses/MTU retains the stack.
+Protocol keepalive, backoff, DTLS fallback and reconnection belong to sing-openconnect. Release builds confirm the minimum DTLS payload before probing larger sizes, adapt probe timeouts to RTT and deliver incoming packets during probing. Without a confirmed payload the session uses CSTP/TLS while DTLS retries.
+
+Rekeying with the same address and prefix set retains the stack, including reordered or duplicate prefixes. When only the MTU changes, the prepared gVisor device updates in place. A decrease triggers TCP resegmentation and retransmission. After an increase, existing connections can keep their smaller segments. A different address set, or an MTU change on a device without live updates, replaces the stack and closes the previous sockets. Transport interruptions can still lose UDP packets or disrupt remote sessions.
 
 ## Host-managed authentication
 
